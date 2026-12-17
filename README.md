@@ -171,6 +171,11 @@ the coverage at least stays the same before you submit a pull request.
 Distributed under the terms of the [Apache Software License 2.0] license,
 "napari-pystackreg" is free and open source software.
 
+This license covers the code of the plugin only. The registration itself is done by
+[pystackreg](https://github.com/glichtner/pystackreg), which is installed as a dependency and is licensed separately:
+since version 0.3.0 under the GNU General Public License, version 3 or later. Its terms apply when you redistribute
+the plugin together with pystackreg.
+
 ## Issues
 
 If you encounter any problems, please [file an issue] along with a detailed description.
