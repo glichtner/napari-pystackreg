@@ -1,1 +1,1 @@
-pystackreg>=0.2.6
+pystackreg>=0.3.0

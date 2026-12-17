@@ -44,6 +44,8 @@ next image).
 
 ## Installation
 
+``napari-pystackreg`` requires Python 3.10 or newer and [pystackreg](https://github.com/glichtner/pystackreg) 0.3.0 or newer.
+
 You can install ``napari-pystackreg`` via [pip](https://pypi.org/project/pip/) from [PyPI](https://pypi.org/):
 
     pip install napari-pystackreg
@@ -70,7 +72,7 @@ Start up napari, e.g. from the command line:
     napari
 
 Then, load an image stack (e.g. via ``File > Open Image...``) that you want to register. You can also use the example
-stack provided by the pluging (``File > Open Sample > napari-pystackreg: PC12 moving example``).
+stack provided by the plugin (``File > Open Sample > napari-pystackreg: PC12 moving example``).
 Then, select the ``napari-pystackreg`` plugin from the ``Plugins > napari-pystackreg: pystackreg`` menu.
 
 ![](https://github.com/glichtner/napari-pystackreg/raw/main/docs/ui-initial.png)
@@ -92,6 +94,8 @@ A variety of options are available to control the registration process:
 * `Moving-average stack before register`: Apply a moving average to the stack before registration. This can be useful to
   reduce noise in the stack (if the signal-to-noise ratio is very low). The moving average is applied to the stack only
   for determining the transformation matrices, but not for the actual transforming of the stack.
+* `Threads`: The number of threads that register and transform the frames. More threads are faster and need more
+  memory. The result does not depend on the number of threads.
 * `Transformation matrix file`: Transformation matrices can be saved to or loaded from a file for permanent storage.
 
 ### Reference frame
@@ -114,6 +118,13 @@ When selecting the `Moving-average stack before register` option, the number of 
 be set via the spinbox below the option.
 
 ![](https://github.com/glichtner/napari-pystackreg/raw/main/docs/ui-moving-average.png)
+
+### Threads
+By default, the frames are registered and transformed one after the other. With more than one thread, several frames
+are processed at the same time, which is faster on a computer with several CPU cores. The result is identical for
+every number of threads. Each thread needs working memory for one registration (about 14 images of the frame size in
+double precision, i.e. about 28 MB for frames of 512 x 512 pixels and about 450 MB for frames of 2048 x 2048 pixels),
+so use fewer threads for very large frames.
 
 ### Transformation matrix file
 The transformation matrices can be saved to or loaded from a file for permanent storage. This can be useful if you want
@@ -145,6 +156,10 @@ new layer will be the name of the original stack with the prefix `Registered`.
 Finally, the `Register & Transform` button will perform both the registration and transformation steps in one go.
 
 ----------------------------------
+
+## Changelog
+
+See [CHANGELOG.md](https://github.com/glichtner/napari-pystackreg/blob/main/CHANGELOG.md).
 
 ## Contributing
 
