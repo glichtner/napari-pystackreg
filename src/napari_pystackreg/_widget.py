@@ -3,8 +3,8 @@ import sys
 
 import napari
 import numpy as np
-from napari.types import ImageData
 from napari.utils.notifications import show_info
+from qtpy.QtCore import Signal
 from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -23,6 +23,16 @@ from ._util import patch_worker_for_coverage
 running_coverage = (
     "coverage" in sys.modules or "pytest" in sys.modules
 )  # detect if coverage is running to enable correct handling of QThreads
+
+
+def available_cpus():
+    """Number of CPUs that this process can use (at least 1)."""
+    process_cpu_count = getattr(os, "process_cpu_count", None)  # >= 3.13
+    if process_cpu_count is not None:
+        return process_cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0)) or 1
+    return os.cpu_count() or 1
 
 
 def connect_visibility_to_checkbox(
@@ -46,6 +56,10 @@ created (using a subset size of moving_average) before registration."""  # noqa:
 TOOLTIP_N_FRAMES = """If reference is 'first', then this parameter specifies the
 number of frames from the beginning of the stack that should
 be averaged to yield the reference image."""  # noqa: E501
+TOOLTIP_THREADS = """Number of threads that register and transform the frames.
+More threads are faster and need more memory (per thread about 14 images
+of the frame size in double precision). The result does not depend on
+the number of threads."""  # noqa: E501
 TOOLTIP_TRANSFORMATION_MATRIX = (
     "Transformation matrices can be saved to "
     "or loaded from a file for permanent storage."
@@ -80,6 +94,16 @@ class PystackregWidget(QWidget):
         "bilinear": "Bilinear",
     }
 
+    MESSAGES = {
+        "register": "Registered image",
+        "transform": "Transformed image",
+        "register_transform": "Registered & transformed image",
+    }
+
+    # (label, finished frames, total frames); emitted by the worker thread
+    # and delivered by Qt in the GUI thread
+    progress_changed = Signal(str, int, int)
+
     def __init__(self, napari_viewer):
         super().__init__()
         self.viewer = napari_viewer
@@ -90,6 +114,8 @@ class PystackregWidget(QWidget):
         # Parameters
         self.tmats = None
         self.worker = None
+        self._job = None  # description of the running job, None if idle
+        self.progress_changed.connect(self._on_progress)
 
         layout = QFormLayout()
         self.setLayout(layout)
@@ -144,9 +170,9 @@ class PystackregWidget(QWidget):
         )
         self.perform_moving_average.setChecked(False)
         self.perform_moving_average.setToolTip(TOOLTIP_MOVING_AVERAGE)
-        self.perform_moving_average.stateChanged.connect(
-            lambda state: connect_visibility_to_checkbox(
-                state, self.moving_average_label, self.moving_average
+        self.perform_moving_average.toggled.connect(
+            lambda checked: connect_visibility_to_checkbox(
+                checked, self.moving_average_label, self.moving_average
             )
         )
         layout.addRow(self.perform_moving_average)
@@ -160,6 +186,16 @@ class PystackregWidget(QWidget):
         self.moving_average.setMaximum(1)
         self.moving_average.setToolTip(TOOLTIP_MOVING_AVERAGE)
         layout.addRow(self.moving_average_label, self.moving_average)
+
+        # Threads
+        self.n_jobs = QSpinBox()
+        self.n_jobs.setMinimum(1)
+        self.n_jobs.setMaximum(available_cpus())
+        self.n_jobs.setValue(1)
+        self.n_jobs.setToolTip(TOOLTIP_THREADS)
+        label = QLabel("Threads")
+        label.setToolTip(TOOLTIP_THREADS)
+        layout.addRow(label, self.n_jobs)
 
         # Transformation Matrix from/to file
         self.tmat_label = QLabel("Transformation matrix file")
@@ -232,6 +268,8 @@ class PystackregWidget(QWidget):
         fname = QFileDialog.getSaveFileName(
             self, "Save transformation matrices to file", filter="*.npy"
         )[0]
+        if not fname:  # dialog was cancelled
+            return
         self._save_tmat(fname)
         show_info("Saved transformation matrices to file")
 
@@ -239,6 +277,8 @@ class PystackregWidget(QWidget):
         fname = QFileDialog.getOpenFileName(
             self, "Open transformation matrix file", filter="*.npy"
         )[0]
+        if not fname:  # dialog was cancelled
+            return
 
         try:
             self._load_tmat(fname)
@@ -247,11 +287,9 @@ class PystackregWidget(QWidget):
             return
 
         self.status.setText(f'Loaded from "{os.path.basename(fname)}"')
-        self.btn_tmat_save.setEnabled(True)
 
         # if image is open we can now transform it
-        if self.image.currentData() is not None:
-            self.btn_transform.setEnabled(True)
+        self._update_buttons()
         show_info("Loaded transformation matrices from file")
 
     def _transformation_onchange(self, value: str):
@@ -269,35 +307,26 @@ class PystackregWidget(QWidget):
         for k, v in refs.items():
             self.reference.addItem(v, k)
 
-    def _change_button_accessibility(self, value: bool):
-        self.btn_register.setEnabled(value)
-        self.btn_transform.setEnabled(value)
-        self.btn_register_transform.setEnabled(value)
+    def _update_buttons(self):
+        """Enable the buttons that can be used in the current state."""
+        idle = self._job is None
+        has_image = self.image.count() > 0
+        has_tmats = self.tmats is not None
+
+        self.btn_register.setEnabled(idle and has_image)
+        self.btn_transform.setEnabled(idle and has_image and has_tmats)
+        self.btn_register_transform.setEnabled(idle and has_image)
+        self.btn_tmat_load.setEnabled(idle)
+        self.btn_tmat_save.setEnabled(idle and has_tmats)
 
     def _btn_register_onclick(self, value: bool):
-        self._change_button_accessibility(False)
-        try:
-            self._run("register")
-        finally:
-            show_info("Registered image")
-            self._change_button_accessibility(True)
+        self._run("register")
 
     def _btn_transform_onclick(self, value: bool):
-        self._change_button_accessibility(False)
-        # run transform
-        try:
-            self._run("transform")
-        finally:
-            show_info("Transformed image")
-            self._change_button_accessibility(True)
+        self._run("transform")
 
     def _btn_register_transform_onclick(self, value: bool):
-        self._change_button_accessibility(False)
-        try:
-            self._run("register_transform")
-        finally:
-            show_info("Registered & transformed image")
-            self._change_button_accessibility(True)
+        self._run("register_transform")
 
     def _reference_onchange(self, value: str):
         visible = self.reference.currentData() == "first"
@@ -319,20 +348,14 @@ class PystackregWidget(QWidget):
             ):
                 self.image.addItem(x.name, x.data)
 
-        if self.image.count() < 1:
-            self.btn_register.setEnabled(False)
-            self.btn_transform.setEnabled(False)
-            self.btn_register_transform.setEnabled(False)
-        else:
-            self.btn_register.setEnabled(True)
-            self.btn_transform.setEnabled(self.tmats is not None)
-            self.btn_register_transform.setEnabled(True)
+        self._update_buttons()
 
     def _run(self, action):
-        import numpy as np
         from napari.qt import thread_worker
         from pystackreg import StackReg
-        from pystackreg.util import running_mean, simple_slice, to_int_dtype
+
+        if self._job is not None:
+            raise RuntimeError("A registration is already running")
 
         transformations = {
             "translation": StackReg.TRANSLATION,
@@ -350,139 +373,117 @@ class PystackregWidget(QWidget):
         )
 
         n_frames = self.n_frames.value()
+        n_jobs = self.n_jobs.value()
         reference = self.reference.currentData()
 
         if reference not in self.REFERENCES:
             raise ValueError(f'Unknown reference "{reference}"')
 
         image = self.image.currentData()
+        tmats = self.tmats
+        register = action in ["register", "register_transform"]
+        transform = action in ["transform", "register_transform"]
 
-        self.pbar.setMaximum(image.shape[0] - 1)
-
-        def hide_pbar():
-            self.pbar_label.setVisible(False)
-            self.pbar.setVisible(False)
-
-        def show_pbar():
-            self.pbar_label.setVisible(True)
-            self.pbar.setVisible(True)
-
-        @thread_worker(connect={"returned": hide_pbar}, start_thread=False)
-        def _register_stack(image) -> ImageData:
-
-            sr = StackReg(transformations[transformation])
-
-            axis = 0
-
-            if action in ["register", "register_transform"]:
-                image_reg = image
-                idx_start = 1
-
-                if moving_average > 1:
-                    idx_start = 0
-                    size = [0] * len(image_reg.shape)
-                    size[axis] = moving_average
-                    image_reg = running_mean(
-                        image_reg, moving_average, axis=axis
-                    )
-
-                tmatdim = 4 if transformation == "bilinear" else 3
-
-                tmats = np.repeat(
-                    np.identity(tmatdim).reshape((1, tmatdim, tmatdim)),
-                    image_reg.shape[axis],
-                    axis=0,
-                ).astype(np.double)
-
-                if reference == "first":
-                    ref = np.mean(
-                        image_reg.take(range(n_frames), axis=axis), axis=axis
-                    )
-                elif reference == "mean":
-                    ref = image_reg.mean(axis=0)
-                    idx_start = 0
-                elif reference == "previous":
-                    pass
-                else:  # pragma: no cover - can't be reached due to check above
-                    raise ValueError(f'Unknown reference "{reference}"')
-
-                self.pbar_label.setText("Registering...")
-
-                iterable = range(idx_start, image_reg.shape[axis])
-
-                for i in iterable:
-                    slc = [slice(None)] * len(image_reg.shape)
-                    slc[axis] = i
-
-                    if reference == "previous":
-                        ref = image_reg.take(i - 1, axis=axis)
-
-                    tmats[i, :, :] = sr.register(
-                        ref, simple_slice(image_reg, i, axis)
-                    )
-
-                    if reference == "previous" and i > 0:
-                        tmats[i, :, :] = np.matmul(
-                            tmats[i, :, :], tmats[i - 1, :, :]
-                        )
-
-                    yield i - idx_start + 1
-
-                self.tmats = tmats
-                image_name = self.image.itemText(self.image.currentIndex())
-                transformation_name = self.TRANSFORMATIONS[transformation]
-                self.status.setText(
-                    f'Registered "{image_name}" [{transformation_name}]'
+        def report(label):
+            def progress_callback(current_iteration, end_iteration):
+                self.progress_changed.emit(
+                    label, current_iteration, end_iteration
                 )
-                self.btn_tmat_save.setEnabled(True)
 
-            if action in ["transform", "register_transform"]:
-                tmats = self.tmats
+            return progress_callback
 
-                # transform
+        @thread_worker(start_thread=False)
+        def _register_stack():
+            # Runs in a worker thread and must therefore not touch any
+            # widget: progress is reported through a signal and the result
+            # is applied in _on_returned(), both in the GUI thread.
+            stack = np.asarray(image)
+            sr = StackReg(transformations[transformation])
+            matrices = tmats
 
-                out = image.copy().astype(float)
+            if register:
+                matrices = sr.register_stack(
+                    stack,
+                    reference=reference,
+                    n_frames=n_frames,
+                    moving_average=moving_average,
+                    progress_callback=report("Registering..."),
+                    # the frames are along the first axis of the layer,
+                    # as napari shows them; there is no axis to choose
+                    suppress_axis_warning=True,
+                    n_jobs=n_jobs,
+                )
 
-                self.pbar_label.setText("Transforming...")
-                yield 0  # reset pbar
+            out = None
+            if transform:
+                if np.issubdtype(stack.dtype, np.integer):
+                    # keep the dtype of the input (rounded and clipped)
+                    out = np.empty(stack.shape, dtype=stack.dtype)
 
-                for i in range(image.shape[axis]):
-                    slc = [slice(None)] * len(out.shape)
-                    slc[axis] = i
-                    out[tuple(slc)] = sr.transform(
-                        simple_slice(image, i, axis), tmats[i, :, :]
-                    )
-                    yield i
+                out = sr.transform_stack(
+                    stack,
+                    tmats=matrices,
+                    out=out,
+                    progress_callback=report("Transforming..."),
+                    n_jobs=n_jobs,
+                )
 
-                # convert to original dtype
-                if np.issubdtype(image.dtype, np.integer):
-                    out = to_int_dtype(out, image.dtype)
+            return matrices, out
 
-                return out
-
-        def on_yield(x):
-            self.pbar.setValue(x)
-
-        def on_return(img):
-            if img is None:
-                return
-            image_name = self.image.itemText(self.image.currentIndex())
-
-            transformation_name = self.transformation.itemText(
-                self.transformation.currentIndex()
-            )
-
-            layer_name = f"Registered {image_name} ({transformation_name})"
-            self.viewer.add_image(data=img, name=layer_name)
-
-        self.worker = _register_stack(image)
+        self.worker = _register_stack()
 
         if running_coverage:
             # workaround for coverage, which does not detect QThread properly
             # see https://github.com/nedbat/coveragepy/issues/686
             patch_worker_for_coverage(self.worker)
-        self.worker.yielded.connect(on_yield)
-        self.worker.returned.connect(on_return)
+        self.worker.returned.connect(self._on_returned)
+        self.worker.finished.connect(self._on_finished)
+
+        self._job = {
+            "action": action,
+            "register": register,
+            "image_name": self.image.itemText(self.image.currentIndex()),
+            "transformation_name": self.TRANSFORMATIONS[transformation],
+        }
+        self._update_buttons()
+
+        # busy indicator until the first frame is done
+        self.pbar_label.setText("")
+        self.pbar.setRange(0, 0)
+        self.pbar_label.setVisible(True)
+        self.pbar.setVisible(True)
+
         self.worker.start()
 
-        show_pbar()
+    def _on_progress(self, label: str, current: int, total: int):
+        self.pbar_label.setText(label)
+        self.pbar.setRange(0, total)
+        self.pbar.setValue(current)
+
+    def _on_returned(self, result):
+        """Apply the result of a job that finished without an error."""
+        job = self._job
+        tmats, image = result
+
+        if job["register"]:
+            self.tmats = tmats
+            self.status.setText(
+                f'Registered "{job["image_name"]}" '
+                f"[{job['transformation_name']}]"
+            )
+
+        if image is not None:
+            layer_name = (
+                f"Registered {job['image_name']} "
+                f"({job['transformation_name']})"
+            )
+            self.viewer.add_image(data=image, name=layer_name)
+
+        show_info(self.MESSAGES[job["action"]])
+
+    def _on_finished(self):
+        """Called after every job, also after one that raised an error."""
+        self._job = None
+        self.pbar_label.setVisible(False)
+        self.pbar.setVisible(False)
+        self._update_buttons()

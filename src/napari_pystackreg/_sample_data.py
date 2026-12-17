@@ -1,14 +1,6 @@
-"""
-This module is an example of a barebones sample data provider for napari.
+"""Sample data: the unregistered PC12 example stack of pystackreg."""
 
-It implements the "sample data" specification.
-see: https://napari.org/plugins/guides.html?#sample-data
-
-Replace code below according to your needs.
-"""
 from __future__ import annotations
-
-from typing import List
 
 from napari.types import LayerData
 from skimage.io import imread
@@ -20,7 +12,7 @@ SAMPLE_DATA_URI = (
 )
 
 
-def load_sample_data() -> List[LayerData]:
+def load_sample_data() -> list[LayerData]:
     """
     Load sample data from github
 
